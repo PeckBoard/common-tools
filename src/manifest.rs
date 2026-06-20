@@ -1,0 +1,162 @@
+//! The plugin manifest: identity, the single `mcp.tool.invoke` hook, the MCP
+//! tools this plugin provides (with their input schemas), and the host
+//! permissions those tools require.
+
+/// Build the manifest JSON string returned by the `manifest` export.
+pub fn manifest_json() -> String {
+    let manifest = serde_json::json!({
+        "description": env!("CARGO_PKG_DESCRIPTION"),
+        "version": env!("CARGO_PKG_VERSION"),
+        "repository": env!("CARGO_PKG_REPOSITORY"),
+
+        "hooks": ["mcp.tool.invoke"],
+
+        "mcp_tools": [
+            {
+                "name": "math",
+                "title": "Evaluate math",
+                "description": "Evaluate an arithmetic expression and return the numeric result. Supports + - * / %, ^/** (power), parentheses, unary minus, the constants pi/e/tau, and functions: abs, sqrt, sin, cos, tan, asin, acos, atan, ln, log/log10, log2, exp, floor, ceil, round, sign, min, max, pow.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "expression": { "type": "string", "description": "The expression to evaluate, e.g. \"sqrt(2) * (3 + 4)^2\"." }
+                    },
+                    "required": ["expression"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "fetch_web",
+                "title": "Fetch a web page",
+                "description": "Fetch a public http(s) URL (GET or HEAD) and STORE the body, returning a compact reference plus a short preview instead of the whole page. Private/loopback hosts are blocked; redirects are not followed (the Location is surfaced as redirect_location so you can re-fetch it). Use web_get_part with the returned reference to read specific lines, a slice, or search matches.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "Absolute http(s) URL to fetch." },
+                        "method": { "type": "string", "enum": ["GET", "HEAD"], "description": "HTTP method (default GET)." },
+                        "headers": { "type": "object", "description": "Optional extra request headers (string→string).", "additionalProperties": { "type": "string" } }
+                    },
+                    "required": ["url"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "web_get_part",
+                "title": "Read part of a fetched page",
+                "description": "Read a portion of a page previously stored by fetch_web or parse_web, addressed by its reference. Modes: 'info' (metadata: url, status, content_type, title, length, line_count), 'lines' (start_line + line_count), 'slice' (offset + length in characters), 'search' (find a query string, returns matching line numbers + snippets).",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "reference": { "type": "string", "description": "Reference id returned by fetch_web/parse_web." },
+                        "mode": { "type": "string", "enum": ["info", "lines", "slice", "search"], "description": "What to return (default info)." },
+                        "start_line": { "type": "integer", "description": "lines mode: 1-based first line." },
+                        "line_count": { "type": "integer", "description": "lines mode: how many lines (default 100)." },
+                        "offset": { "type": "integer", "description": "slice mode: 0-based character offset." },
+                        "length": { "type": "integer", "description": "slice mode: number of characters (default 4000)." },
+                        "query": { "type": "string", "description": "search mode: substring to find." },
+                        "case_insensitive": { "type": "boolean", "description": "search mode: case-insensitive (default true)." },
+                        "max_matches": { "type": "integer", "description": "search mode: cap on matches (default 30)." }
+                    },
+                    "required": ["reference"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "parse_web",
+                "title": "Parse a web page to text",
+                "description": "Convert an HTML page to readable text and extract its title, headings, and links. Pass either a `url` (fetched now) or a `reference` from a prior fetch_web. Returns the structure inline plus a text_reference you can read in full with web_get_part.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "Absolute http(s) URL to fetch and parse." },
+                        "reference": { "type": "string", "description": "Reference of an already-fetched page to parse instead of fetching." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "search_files",
+                "title": "Search project files",
+                "description": "Search the contents of files in the current project folder for a literal string or regex, returning matching file paths, line numbers, and line text. Scoped to the caller's project folder (build/vendor/hidden dirs are skipped by the host).",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Text or regex to search for." },
+                        "regex": { "type": "boolean", "description": "Treat query as a regular expression (default false = literal)." },
+                        "case_insensitive": { "type": "boolean", "description": "Case-insensitive match (default false)." },
+                        "path_contains": { "type": "string", "description": "Only search files whose path contains this substring." },
+                        "max_results": { "type": "integer", "description": "Cap on returned matches (default 200)." }
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "list_files",
+                "title": "List project files",
+                "description": "List files in the current project folder (relative path + byte size). Optionally filter by a path substring. Scoped to the caller's folder.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path_contains": { "type": "string", "description": "Only list files whose path contains this substring." },
+                        "max": { "type": "integer", "description": "Cap on returned files (default 1000)." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "read_file",
+                "title": "Read a project file",
+                "description": "Read a UTF-8 text file from the current project folder. Optionally return only a line window (start_line + line_count). Path must be project-relative and stay within the folder.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Project-relative file path." },
+                        "start_line": { "type": "integer", "description": "1-based first line of an optional window." },
+                        "line_count": { "type": "integer", "description": "Number of lines to return from start_line (default 200)." }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "git",
+                "title": "Run a read-only git command",
+                "description": "Run a READ-ONLY git subcommand in the current project folder and return its output (exit_code, stdout, stderr). Permitted subcommands: status, log, diff, show, branch, blame, ls-files, ls-tree, rev-parse, rev-list, describe, shortlog, tag, remote, for-each-ref, cat-file, name-rev, symbolic-ref, whatchanged, reflog. Mutating commands are rejected.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "subcommand": { "type": "string", "description": "The git subcommand, e.g. \"log\" or \"diff\"." },
+                        "args": { "type": "array", "items": { "type": "string" }, "description": "Additional argv passed after the subcommand, e.g. [\"--oneline\", \"-n\", \"10\"]." },
+                        "timeout_secs": { "type": "integer", "description": "Optional timeout (default 120, max 600)." }
+                    },
+                    "required": ["subcommand"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "run_tests",
+                "title": "Run the project's tests",
+                "description": "Run the project's test suite in the current folder and return the result (exit_code, passed, stdout, stderr). With runner=auto (default) the runner is detected from project markers (Cargo.toml→cargo, package.json→npm, go.mod→go, pyproject/pytest→pytest, pom.xml→maven, build.gradle→gradle, Gemfile→rspec, composer.json→phpunit). Pass `args` to forward extra arguments (e.g. a test name filter).",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "runner": { "type": "string", "enum": ["auto", "cargo", "npm", "pnpm", "yarn", "pytest", "go", "gradle", "maven", "rspec", "phpunit", "dotnet"], "description": "Which runner to use (default auto)." },
+                        "args": { "type": "array", "items": { "type": "string" }, "description": "Extra arguments forwarded to the runner." },
+                        "timeout_secs": { "type": "integer", "description": "Optional timeout (default 300, max 600)." }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        ],
+
+        "permissions": [
+            "provide_mcp_tools",
+            "data_store",
+            "project_files_read",
+            "http_fetch",
+            "process_exec"
+        ],
+    });
+    manifest.to_string()
+}

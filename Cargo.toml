@@ -1,0 +1,35 @@
+[package]
+name = "peckboard-common-tools-plugin"
+version = "0.1.0"
+edition = "2024"
+description = "Common worker tools for Peckboard (math, web fetch/parse, file search, git, tests), served as a WASM plugin."
+repository = "https://github.com/PeckBoard/common-tools"
+license = "MIT"
+publish = false
+
+[lib]
+# Extism loads plugins as WASM cdylibs. The compiled artifact is
+# `target/wasm32-unknown-unknown/release/peckboard_common_tools_plugin.wasm`.
+crate-type = ["cdylib"]
+
+[dependencies]
+# Extism Plugin Development Kit. Must stay major-version compatible with the
+# host runtime Peckboard embeds (extism 1.x — see peckboard/Cargo.toml).
+extism-pdk = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Regex engine for `search_files` and the HTML parser. `unicode-case` is kept
+# so user `(?i)` patterns and our case-insensitive tag matching fold correctly.
+regex = { version = "1", default-features = false, features = [
+    "std",
+    "perf",
+    "unicode-case",
+    "unicode-perl",
+] }
+
+[profile.release]
+# Smaller, self-contained wasm: strip and optimize for size. The sandbox
+# memory limit is 128 MB, but a lean module loads faster.
+opt-level = "s"
+lto = true
+strip = true

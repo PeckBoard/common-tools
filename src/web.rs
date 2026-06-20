@@ -1,0 +1,609 @@
+//! Web tools: `fetch_web`, `web_get_part`, and `parse_web`.
+//!
+//! `fetch_web` pulls a URL through the host's SSRF-contained fetch, stores the
+//! body in the plugin document store under a generated **reference**, and
+//! returns that reference plus a short preview — so a large page never floods
+//! the agent's context. The agent then calls `web_get_part` to pull specific
+//! lines / a byte slice / search matches out of the stored page. `parse_web`
+//! converts HTML to readable text, extracts the title / headings / links, and
+//! stores the cleaned text as its own reference.
+
+use crate::host::{HostFn, call_host, gen_id, store_list};
+
+/// Document-store collection holding fetched/parsed page bodies.
+const PAGES_COLLECTION: &str = "pages";
+/// Max raw bytes per stored chunk doc (kept well under core's 256 KiB doc cap
+/// so the JSON envelope + escaping still fits).
+const PAGE_CHUNK_BYTES: usize = 100_000;
+/// Ceiling on stored chunks per page (~4 MiB); the rest is dropped + flagged.
+const PAGE_MAX_CHUNKS: usize = 40;
+/// Characters of body returned inline as a preview by `fetch_web`.
+const PREVIEW_CHARS: usize = 1500;
+
+// ── fetch_web ─────────────────────────────────────────────────────────
+
+pub fn fetch_web_tool(args: serde_json::Value) -> Result<serde_json::Value, String> {
+    let url = args
+        .get("url")
+        .and_then(|v| v.as_str())
+        .ok_or("`url` (string) is required")?
+        .to_string();
+    let method = args
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("GET")
+        .to_string();
+
+    let mut req = serde_json::json!({ "url": url, "method": method });
+    if let Some(h) = args.get("headers").filter(|h| h.is_object()) {
+        req["headers"] = h.clone();
+    }
+    let resp = call_host(HostFn::HttpFetch, &req)?;
+
+    let status = resp["status"].as_u64().unwrap_or(0);
+    let final_url = resp["final_url"].as_str().unwrap_or(&url).to_string();
+    let body = resp["body"].as_str().unwrap_or("").to_string();
+    let fetch_truncated = resp["truncated"].as_bool().unwrap_or(false);
+    let content_type = resp["headers"]["content-type"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let location = resp["headers"]["location"].as_str().map(str::to_string);
+
+    let title = extract_title(&body);
+    let reference = gen_id();
+    let store_truncated = store_page(
+        &reference,
+        &serde_json::json!({
+            "url": url,
+            "final_url": final_url,
+            "status": status,
+            "content_type": content_type,
+            "title": title,
+        }),
+        &body,
+    )?;
+
+    let mut out = serde_json::json!({
+        "reference": reference,
+        "status": status,
+        "final_url": final_url,
+        "content_type": content_type,
+        "title": title,
+        "length": body.chars().count(),
+        "line_count": body.lines().count(),
+        "truncated": fetch_truncated || store_truncated,
+        "preview": take_chars(&body, PREVIEW_CHARS),
+        "next": "Use web_get_part with this reference (modes: info | lines | slice | search) to read more.",
+    });
+    // Surface a redirect's target so the agent can re-fetch it (we don't follow
+    // redirects host-side, to keep the SSRF check on every hop).
+    if (300..400).contains(&status)
+        && let Some(loc) = location
+    {
+        out["redirect_location"] = serde_json::Value::String(loc);
+    }
+    Ok(out)
+}
+
+// ── web_get_part ──────────────────────────────────────────────────────
+
+pub fn web_get_part_tool(args: serde_json::Value) -> Result<serde_json::Value, String> {
+    let reference = args
+        .get("reference")
+        .and_then(|v| v.as_str())
+        .ok_or("`reference` (string, from fetch_web/parse_web) is required")?;
+    let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("info");
+
+    let meta = load_page_meta(reference)?
+        .ok_or_else(|| format!("unknown reference '{reference}' (it may have expired)"))?;
+
+    match mode {
+        "info" => {
+            let text = load_page_text(reference)?;
+            Ok(serde_json::json!({
+                "reference": reference,
+                "url": meta["url"],
+                "final_url": meta["final_url"],
+                "status": meta["status"],
+                "content_type": meta["content_type"],
+                "title": meta["title"],
+                "length": text.chars().count(),
+                "line_count": text.lines().count(),
+            }))
+        }
+        "lines" => {
+            let text = load_page_text(reference)?;
+            let start = args
+                .get("start_line")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .max(1) as usize;
+            let count = args
+                .get("line_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(100)
+                .clamp(1, 5000) as usize;
+            let all: Vec<&str> = text.lines().collect();
+            let total = all.len();
+            let from = (start - 1).min(total);
+            let to = (from + count).min(total);
+            let slice = all[from..to].join("\n");
+            Ok(serde_json::json!({
+                "reference": reference,
+                "start_line": start,
+                "returned_lines": to - from,
+                "total_lines": total,
+                "has_more": to < total,
+                "content": slice,
+            }))
+        }
+        "slice" => {
+            let text = load_page_text(reference)?;
+            let chars: Vec<char> = text.chars().collect();
+            let total = chars.len();
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let length = args
+                .get("length")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4000)
+                .clamp(1, 100_000) as usize;
+            let from = offset.min(total);
+            let to = (from + length).min(total);
+            Ok(serde_json::json!({
+                "reference": reference,
+                "offset": from,
+                "returned": to - from,
+                "total_length": total,
+                "has_more": to < total,
+                "content": chars[from..to].iter().collect::<String>(),
+            }))
+        }
+        "search" => {
+            let text = load_page_text(reference)?;
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .ok_or("`query` is required for search mode")?;
+            let ci = args
+                .get("case_insensitive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let max = args
+                .get("max_matches")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(30)
+                .clamp(1, 500) as usize;
+            let needle = if ci {
+                query.to_lowercase()
+            } else {
+                query.to_string()
+            };
+            let mut matches = Vec::new();
+            for (i, line) in text.lines().enumerate() {
+                let hay = if ci {
+                    line.to_lowercase()
+                } else {
+                    line.to_string()
+                };
+                if hay.contains(&needle) {
+                    matches
+                        .push(serde_json::json!({ "line": i + 1, "text": take_chars(line, 400) }));
+                    if matches.len() >= max {
+                        break;
+                    }
+                }
+            }
+            Ok(serde_json::json!({
+                "reference": reference,
+                "query": query,
+                "match_count": matches.len(),
+                "truncated": matches.len() >= max,
+                "matches": matches,
+            }))
+        }
+        other => Err(format!(
+            "unknown mode '{other}'; use info | lines | slice | search"
+        )),
+    }
+}
+
+// ── parse_web ─────────────────────────────────────────────────────────
+
+pub fn parse_web_tool(args: serde_json::Value) -> Result<serde_json::Value, String> {
+    // Source: an explicit reference (already fetched) or a url (fetch now).
+    let html = if let Some(reference) = args.get("reference").and_then(|v| v.as_str()) {
+        load_page_text(reference)?
+    } else if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
+        let resp = call_host(HostFn::HttpFetch, &serde_json::json!({ "url": url }))?;
+        resp["body"].as_str().unwrap_or("").to_string()
+    } else {
+        return Err("provide either `url` or `reference`".to_string());
+    };
+
+    let parsed = parse_html(&html);
+
+    // Store the cleaned text under its own reference for follow-up reads.
+    let reference = gen_id();
+    let store_truncated = store_page(
+        &reference,
+        &serde_json::json!({
+            "url": args.get("url").cloned().unwrap_or(serde_json::Value::Null),
+            "final_url": serde_json::Value::Null,
+            "status": serde_json::Value::Null,
+            "content_type": "text/plain",
+            "title": parsed.title,
+        }),
+        &parsed.text,
+    )?;
+
+    let headings: Vec<serde_json::Value> = parsed
+        .headings
+        .iter()
+        .take(100)
+        .map(|(lvl, t)| serde_json::json!({ "level": lvl, "text": t }))
+        .collect();
+    let links: Vec<serde_json::Value> = parsed
+        .links
+        .iter()
+        .take(200)
+        .map(|(href, t)| serde_json::json!({ "href": href, "text": t }))
+        .collect();
+
+    Ok(serde_json::json!({
+        "title": parsed.title,
+        "text_reference": reference,
+        "text_length": parsed.text.chars().count(),
+        "line_count": parsed.text.lines().count(),
+        "text_truncated": store_truncated,
+        "text_preview": take_chars(&parsed.text, PREVIEW_CHARS),
+        "headings": headings,
+        "heading_count": parsed.headings.len(),
+        "links": links,
+        "link_count": parsed.links.len(),
+        "next": "Use web_get_part with text_reference to read the full cleaned text.",
+    }))
+}
+
+// ── Page storage (chunked across the document store) ──────────────────
+
+/// Store a page body as chunk docs plus a meta doc. Returns `true` when the
+/// body was truncated to fit `PAGE_MAX_CHUNKS`.
+fn store_page(reference: &str, meta: &serde_json::Value, content: &str) -> Result<bool, String> {
+    // Best-effort clear any stale chunks for this reference (ids are random, so
+    // this is just hygiene).
+    let chunks = split_chunks(content);
+    let truncated = chunks.len() > PAGE_MAX_CHUNKS;
+    let kept = chunks.len().min(PAGE_MAX_CHUNKS);
+
+    for (i, chunk) in chunks.iter().take(kept).enumerate() {
+        call_host(
+            HostFn::StorePut,
+            &serde_json::json!({
+                "collection": PAGES_COLLECTION,
+                "key": chunk_key(reference, i),
+                "data": { "text": chunk },
+            }),
+        )?;
+    }
+
+    let mut meta_doc = meta.clone();
+    meta_doc["chunks"] = serde_json::json!(kept);
+    meta_doc["truncated"] = serde_json::json!(truncated);
+    call_host(
+        HostFn::StorePut,
+        &serde_json::json!({
+            "collection": PAGES_COLLECTION,
+            "key": meta_key(reference),
+            "data": meta_doc,
+        }),
+    )?;
+    Ok(truncated)
+}
+
+fn load_page_meta(reference: &str) -> Result<Option<serde_json::Value>, String> {
+    let v = call_host(
+        HostFn::StoreGet,
+        &serde_json::json!({ "collection": PAGES_COLLECTION, "key": meta_key(reference) }),
+    )?;
+    match &v["value"] {
+        serde_json::Value::Null => Ok(None),
+        other => Ok(Some(other.clone())),
+    }
+}
+
+fn load_page_text(reference: &str) -> Result<String, String> {
+    let meta =
+        load_page_meta(reference)?.ok_or_else(|| format!("unknown reference '{reference}'"))?;
+    let chunks = meta["chunks"].as_u64().unwrap_or(0) as usize;
+    let mut text = String::new();
+    for i in 0..chunks {
+        let v = call_host(
+            HostFn::StoreGet,
+            &serde_json::json!({ "collection": PAGES_COLLECTION, "key": chunk_key(reference, i) }),
+        )?;
+        if let Some(s) = v["value"]["text"].as_str() {
+            text.push_str(s);
+        }
+    }
+    Ok(text)
+}
+
+fn meta_key(reference: &str) -> String {
+    format!("{reference}:meta")
+}
+
+fn chunk_key(reference: &str, i: usize) -> String {
+    format!("{reference}:c{i}")
+}
+
+/// Split text into chunks of at most `PAGE_CHUNK_BYTES` raw bytes, never
+/// splitting a UTF-8 character.
+fn split_chunks(content: &str) -> Vec<String> {
+    if content.is_empty() {
+        return vec![String::new()];
+    }
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for ch in content.chars() {
+        if cur.len() + ch.len_utf8() > PAGE_CHUNK_BYTES && !cur.is_empty() {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+/// List how many pages are currently stored (debug/introspection helper).
+#[allow(dead_code)]
+pub fn stored_page_count() -> usize {
+    store_list(PAGES_COLLECTION)
+        .map(|keys| keys.iter().filter(|k| k.ends_with(":meta")).count())
+        .unwrap_or(0)
+}
+
+// ── HTML → text / structure ───────────────────────────────────────────
+
+pub struct ParsedHtml {
+    pub title: String,
+    pub text: String,
+    pub headings: Vec<(u8, String)>,
+    pub links: Vec<(String, String)>,
+}
+
+fn extract_title(html: &str) -> String {
+    let lower = html.to_lowercase();
+    if let Some(start) = lower.find("<title")
+        && let Some(gt) = lower[start..].find('>')
+    {
+        let after = start + gt + 1;
+        if let Some(end) = lower[after..].find("</title>") {
+            return collapse_ws(&decode_entities(&strip_tags(&html[after..after + end])));
+        }
+    }
+    String::new()
+}
+
+/// Parse HTML into readable text plus structured headings/links. Implemented
+/// with small regexes (the `regex` crate has no backreferences, so each
+/// heading level is matched separately).
+pub fn parse_html(html: &str) -> ParsedHtml {
+    use regex::Regex;
+
+    // Drop comments, scripts, and styles wholesale before anything else.
+    let no_comments = Regex::new(r"(?s)<!--.*?-->")
+        .unwrap()
+        .replace_all(html, " ");
+    let no_script = Regex::new(r"(?is)<script\b.*?</script>")
+        .unwrap()
+        .replace_all(&no_comments, " ");
+    let cleaned = Regex::new(r"(?is)<style\b.*?</style>")
+        .unwrap()
+        .replace_all(&no_script, " ")
+        .into_owned();
+
+    let title = extract_title(&cleaned);
+
+    // Headings, per level (no backreferences available).
+    let mut headings = Vec::new();
+    for level in 1u8..=6 {
+        let re = Regex::new(&format!(r"(?is)<h{level}\b[^>]*>(.*?)</h{level}>")).unwrap();
+        for cap in re.captures_iter(&cleaned) {
+            let t = collapse_ws(&decode_entities(&strip_tags(&cap[1])));
+            if !t.is_empty() {
+                headings.push((level, t));
+            }
+        }
+    }
+
+    // Links: href + anchor text.
+    let mut links = Vec::new();
+    let link_re =
+        Regex::new(r#"(?is)<a\b[^>]*?href\s*=\s*["']?([^"'>\s]+)[^>]*>(.*?)</a>"#).unwrap();
+    for cap in link_re.captures_iter(&cleaned) {
+        let href = decode_entities(&cap[1]);
+        let text = collapse_ws(&decode_entities(&strip_tags(&cap[2])));
+        links.push((href, text));
+    }
+
+    // Readable text: turn block/break tags into newlines, strip the rest.
+    let block_re = Regex::new(
+        r"(?i)</?(p|div|br|li|tr|table|ul|ol|h[1-6]|section|article|header|footer|nav|blockquote|pre|hr)[^>]*>",
+    )
+    .unwrap();
+    let with_breaks = block_re.replace_all(&cleaned, "\n");
+    let text_raw = strip_tags(&with_breaks);
+    let text = normalize_text(&decode_entities(&text_raw));
+
+    ParsedHtml {
+        title,
+        text,
+        headings,
+        links,
+    }
+}
+
+/// Remove every `<...>` tag, leaving the text between them.
+fn strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Collapse all runs of whitespace to single spaces and trim.
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Normalize block text: collapse spaces/tabs within a line, drop blank-line
+/// runs to at most one, trim each line, and trim the whole.
+fn normalize_text(s: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut blank_run = 0;
+    for raw in s.lines() {
+        let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !lines.is_empty() {
+                lines.push(String::new());
+            }
+        } else {
+            blank_run = 0;
+            lines.push(line);
+        }
+    }
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Decode the HTML entities that actually show up in page text — the five
+/// predefined ones, common named entities, and numeric (`&#NN;` / `&#xHH;`).
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == '&'
+            && let Some(semi) = bytes[i + 1..].iter().position(|&c| c == ';')
+        {
+            let entity: String = bytes[i + 1..i + 1 + semi].iter().collect();
+            if let Some(ch) = decode_one_entity(&entity) {
+                out.push_str(&ch);
+                i += semi + 2;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn decode_one_entity(entity: &str) -> Option<String> {
+    let named = match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some('\u{00A0}'),
+        "copy" => Some('©'),
+        "reg" => Some('®'),
+        "trade" => Some('™'),
+        "mdash" => Some('—'),
+        "ndash" => Some('–'),
+        "hellip" => Some('…'),
+        "rsquo" | "rsquor" => Some('’'),
+        "lsquo" => Some('‘'),
+        "ldquo" => Some('“'),
+        "rdquo" => Some('”'),
+        "middot" => Some('·'),
+        "bull" => Some('•'),
+        "deg" => Some('°'),
+        "euro" => Some('€'),
+        "pound" => Some('£'),
+        _ => None,
+    };
+    if let Some(c) = named {
+        return Some(c.to_string());
+    }
+    // Numeric: &#123; or &#x1F600;
+    if let Some(rest) = entity.strip_prefix('#') {
+        let code = if let Some(hex) = rest.strip_prefix(['x', 'X']) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            rest.parse::<u32>().ok()?
+        };
+        return char::from_u32(code).map(|c| c.to_string());
+    }
+    None
+}
+
+/// Take at most `n` characters (code points) from `s`.
+fn take_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_chunks_respects_byte_cap_and_char_boundaries() {
+        let big = "é".repeat(PAGE_CHUNK_BYTES); // 2 bytes each → spans many chunks
+        let chunks = split_chunks(&big);
+        assert!(chunks.len() > 1);
+        for c in &chunks {
+            assert!(c.len() <= PAGE_CHUNK_BYTES);
+        }
+        assert_eq!(chunks.concat(), big);
+    }
+
+    #[test]
+    fn strip_and_decode() {
+        assert_eq!(strip_tags("a<b>c</b>d"), "acd");
+        assert_eq!(decode_entities("a &amp; b &lt;c&gt; &#65;"), "a & b <c> A");
+        assert_eq!(decode_entities("&#x41;&#x42;"), "AB");
+    }
+
+    #[test]
+    fn parse_html_extracts_structure() {
+        let html = r#"
+            <html><head><title>Hello &amp; World</title>
+            <style>.x{color:red}</style></head>
+            <body>
+              <h1>Main Heading</h1>
+              <p>Some <b>bold</b> text with a <a href="https://example.com/page">link</a>.</p>
+              <script>var x = '<h2>not a heading</h2>';</script>
+              <h2>Sub</h2>
+            </body></html>"#;
+        let p = parse_html(html);
+        assert_eq!(p.title, "Hello & World");
+        assert!(p.headings.contains(&(1, "Main Heading".to_string())));
+        assert!(p.headings.contains(&(2, "Sub".to_string())));
+        // Script content must not leak into headings or text.
+        assert!(!p.headings.iter().any(|(_, t)| t.contains("not a heading")));
+        assert!(p.text.contains("bold"));
+        assert!(!p.text.to_lowercase().contains("var x"));
+        assert_eq!(
+            p.links,
+            vec![("https://example.com/page".to_string(), "link".to_string())]
+        );
+    }
+}
