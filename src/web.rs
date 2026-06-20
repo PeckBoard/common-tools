@@ -1,6 +1,9 @@
-//! Web tools: `fetch_web`, `web_get_part`, and `parse_web`.
+//! Web tools: `search_web`, `fetch_web`, `web_get_part`, and `parse_web`.
 //!
-//! `fetch_web` pulls a URL through the host's SSRF-contained fetch, stores the
+//! `search_web` queries DuckDuckGo's keyword HTML endpoint through the same
+//! host fetch and returns ranked `{title, url, snippet}` results, so the agent
+//! can find pages when it has no URL yet (then `fetch_web`/`parse_web` reads
+//! one). `fetch_web` pulls a URL through the host's SSRF-contained fetch, stores the
 //! body in the plugin document store under a generated **reference**, and
 //! returns that reference plus a short preview — so a large page never floods
 //! the agent's context. The agent then calls `web_get_part` to pull specific
@@ -19,6 +22,181 @@ const PAGE_CHUNK_BYTES: usize = 100_000;
 const PAGE_MAX_CHUNKS: usize = 40;
 /// Characters of body returned inline as a preview by `fetch_web`.
 const PREVIEW_CHARS: usize = 1500;
+
+/// DuckDuckGo's no-JavaScript keyword endpoint. Returns a plain HTML results
+/// page we can parse without an API key. (The instant-answer JSON API only
+/// covers "instant answers", not ranked web results, so it's not usable here.)
+const SEARCH_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
+/// Hard cap on results returned, regardless of `max_results`.
+const SEARCH_MAX_RESULTS: usize = 25;
+
+// ── search_web ────────────────────────────────────────────────────────
+
+pub fn search_web_tool(args: serde_json::Value) -> Result<serde_json::Value, String> {
+    let query = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .ok_or("`query` (non-empty string) is required")?
+        .to_string();
+    let max = args
+        .get("max_results")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10)
+        .clamp(1, SEARCH_MAX_RESULTS as u64) as usize;
+
+    let url = format!("{SEARCH_ENDPOINT}?q={}", percent_encode(&query));
+    // A browser-ish User-Agent: the HTML endpoint serves an empty page to the
+    // host's default agent string. Headers go through the host's SSRF-checked
+    // fetch like any other request.
+    let resp = call_host(
+        HostFn::HttpFetch,
+        &serde_json::json!({
+            "url": url,
+            "method": "GET",
+            "headers": {
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:124.0) Gecko/20100101 Firefox/124.0",
+                "Accept": "text/html",
+            },
+        }),
+    )?;
+
+    let status = resp["status"].as_u64().unwrap_or(0);
+    let body = resp["body"].as_str().unwrap_or("");
+    if status != 200 {
+        return Err(format!(
+            "web search returned HTTP {status} (DuckDuckGo may be rate-limiting; try again)"
+        ));
+    }
+
+    let results = parse_ddg_results(body, max);
+    Ok(serde_json::json!({
+        "query": query,
+        "engine": "duckduckgo",
+        "result_count": results.len(),
+        "results": results,
+        "next": if results.is_empty() {
+            "No results parsed — refine the query, or the engine returned none."
+        } else {
+            "Call fetch_web or parse_web on a result url to read the page."
+        },
+    }))
+}
+
+/// Pull `{title, url, snippet}` out of a DuckDuckGo HTML results page. Each
+/// result is a `result__a` anchor (title + a `/l/?uddg=…` redirect wrapper)
+/// followed by a `result__snippet` anchor; we pair them by order. Robust to
+/// attribute reordering — the href is pulled from the matched tag separately.
+fn parse_ddg_results(html: &str, max: usize) -> Vec<serde_json::Value> {
+    use regex::Regex;
+
+    let anchor_re = Regex::new(r#"(?is)<a\b([^>]*\bclass="result__a"[^>]*)>(.*?)</a>"#).unwrap();
+    let href_re = Regex::new(r#"(?is)\bhref\s*=\s*"([^"]*)""#).unwrap();
+    let snippet_re =
+        Regex::new(r#"(?is)<a\b[^>]*\bclass="result__snippet"[^>]*>(.*?)</a>"#).unwrap();
+
+    let snippets: Vec<String> = snippet_re
+        .captures_iter(html)
+        .map(|c| collapse_ws(&decode_entities(&strip_tags(&c[1]))))
+        .collect();
+
+    let mut out = Vec::new();
+    for (i, cap) in anchor_re.captures_iter(html).enumerate() {
+        if out.len() >= max {
+            break;
+        }
+        let title = collapse_ws(&decode_entities(&strip_tags(&cap[2])));
+        let href = href_re
+            .captures(&cap[1])
+            .map(|h| decode_entities(&h[1]))
+            .unwrap_or_default();
+        let url = normalize_result_url(&href);
+        if title.is_empty() || url.is_empty() {
+            continue;
+        }
+        out.push(serde_json::json!({
+            "title": title,
+            "url": url,
+            "snippet": snippets.get(i).cloned().unwrap_or_default(),
+        }));
+    }
+    out
+}
+
+/// Turn a DuckDuckGo result href into the real target URL. Results are wrapped
+/// as `//duckduckgo.com/l/?uddg=<percent-encoded url>&rut=…`; unwrap and decode
+/// it. Protocol-relative direct links get an `https:` scheme; anything else is
+/// returned as-is.
+fn normalize_result_url(href: &str) -> String {
+    if let Some(idx) = href.find("uddg=") {
+        let rest = &href[idx + "uddg=".len()..];
+        let encoded = rest.split('&').next().unwrap_or("");
+        return percent_decode(encoded);
+    }
+    if let Some(stripped) = href.strip_prefix("//") {
+        return format!("https://{stripped}");
+    }
+    href.to_string()
+}
+
+/// Percent-encode a query string for a URL (RFC 3986 unreserved set kept
+/// literal; everything else `%`-escaped). Avoids pulling in a urlencoding dep.
+fn percent_encode(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Percent-decode a URL component (`%XX` → byte, `+` → space). Invalid escapes
+/// are passed through literally; the result is lossy-UTF-8 decoded.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => match (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                (Some(h), Some(l)) => {
+                    out.push(h * 16 + l);
+                    i += 3;
+                }
+                _ => {
+                    out.push(b'%');
+                    i += 1;
+                }
+            },
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 
 // ── fetch_web ─────────────────────────────────────────────────────────
 
@@ -605,5 +783,78 @@ mod tests {
             p.links,
             vec![("https://example.com/page".to_string(), "link".to_string())]
         );
+    }
+
+    #[test]
+    fn percent_encode_keeps_unreserved_escapes_rest() {
+        assert_eq!(percent_encode("rust async"), "rust%20async");
+        assert_eq!(percent_encode("a-b_c.d~e"), "a-b_c.d~e");
+        assert_eq!(percent_encode("a&b=c/d"), "a%26b%3Dc%2Fd");
+    }
+
+    #[test]
+    fn percent_decode_handles_escapes_plus_and_bad_input() {
+        assert_eq!(
+            percent_decode("https%3A%2F%2Fwww.rust-lang.org%2F"),
+            "https://www.rust-lang.org/"
+        );
+        assert_eq!(percent_decode("a+b"), "a b");
+        // A dangling/invalid escape is passed through literally, not dropped.
+        assert_eq!(percent_decode("100%done"), "100%done");
+    }
+
+    #[test]
+    fn normalize_result_url_unwraps_ddg_redirect() {
+        assert_eq!(
+            normalize_result_url(
+                "//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpage&rut=abc"
+            ),
+            "https://example.com/page"
+        );
+        // Protocol-relative direct link gets a scheme.
+        assert_eq!(
+            normalize_result_url("//example.org/x"),
+            "https://example.org/x"
+        );
+        // Absolute direct link is left alone.
+        assert_eq!(
+            normalize_result_url("https://example.org/"),
+            "https://example.org/"
+        );
+    }
+
+    #[test]
+    fn parse_ddg_results_extracts_title_url_snippet() {
+        // Trimmed-down shape of a DuckDuckGo HTML results page: a result__a
+        // anchor (title + /l/?uddg= redirect) paired with a result__snippet.
+        let html = r##"
+            <div class="result results_links">
+              <a rel="nofollow" class="result__a"
+                 href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.rust-lang.org%2F&amp;rut=z">
+                 The Rust Programming Language</a>
+              <a class="result__snippet" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.rust-lang.org%2F">
+                 A language empowering everyone to build <b>reliable</b> software.</a>
+            </div>
+            <div class="result results_links">
+              <a class="result__a"
+                 href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdoc.rust-lang.org%2Fbook%2F&amp;rut=y">
+                 The Book</a>
+              <a class="result__snippet" href="#">The official Rust book.</a>
+            </div>"##;
+
+        let results = parse_ddg_results(html, 10);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["title"], "The Rust Programming Language");
+        assert_eq!(results[0]["url"], "https://www.rust-lang.org/");
+        assert_eq!(
+            results[0]["snippet"],
+            "A language empowering everyone to build reliable software."
+        );
+        assert_eq!(results[1]["url"], "https://doc.rust-lang.org/book/");
+
+        // max_results caps the output.
+        assert_eq!(parse_ddg_results(html, 1).len(), 1);
+        // A page with no result anchors yields an empty list, not an error.
+        assert!(parse_ddg_results("<html><body>nothing</body></html>", 10).is_empty());
     }
 }

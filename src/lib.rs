@@ -4,6 +4,8 @@
 //! the `mcp.tool.invoke` hook:
 //!
 //! - **math** — evaluate an arithmetic expression.
+//! - **search_web** — search the public web (DuckDuckGo) and return ranked
+//!   {title, url, snippet} results to find pages when you have no URL yet.
 //! - **fetch_web** / **web_get_part** / **parse_web** — fetch a public web page
 //!   into a stored *reference*, then read specific parts of it (lines / slice /
 //!   search) so a big page never floods the agent's context; plus HTML→text
@@ -110,6 +112,7 @@ fn handle_invoke(payload: serde_json::Value) -> String {
 
     let result: Result<serde_json::Value, String> = match tool.as_str() {
         "math" => math::eval_tool(args),
+        "search_web" => web::search_web_tool(args),
         "fetch_web" => web::fetch_web_tool(args),
         "web_get_part" => web::web_get_part_tool(args),
         "parse_web" => web::parse_web_tool(args),

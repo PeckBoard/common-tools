@@ -26,6 +26,20 @@ pub fn manifest_json() -> String {
                 }
             },
             {
+                "name": "search_web",
+                "title": "Search the web",
+                "description": "Search the public web (via DuckDuckGo) and return the top results as a list of {title, url, snippet}. Use this to find pages when you don't already have a URL; then call fetch_web or parse_web on a result url to read it. Returns ranked results only — it does not fetch the linked pages.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "What to search for, e.g. \"rust async runtime comparison\"." },
+                        "max_results": { "type": "integer", "description": "How many results to return (default 10, max 25)." }
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "fetch_web",
                 "title": "Fetch a web page",
                 "description": "Fetch a public http(s) URL (GET or HEAD) and STORE the body, returning a compact reference plus a short preview instead of the whole page. Private/loopback hosts are blocked; redirects are not followed (the Location is surfaced as redirect_location so you can re-fetch it). Use web_get_part with the returned reference to read specific lines, a slice, or search matches.",

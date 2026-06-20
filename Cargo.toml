@@ -1,8 +1,8 @@
 [package]
 name = "peckboard-common-tools-plugin"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
-description = "Common worker tools for Peckboard (math, web fetch/parse, file search, git, tests), served as a WASM plugin."
+description = "Common worker tools for Peckboard (math, web search/fetch/parse, file search, git, tests), served as a WASM plugin."
 repository = "https://github.com/PeckBoard/common-tools"
 license = "MIT"
 publish = false
