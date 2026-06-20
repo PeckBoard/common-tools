@@ -15,10 +15,15 @@
 pub enum HostFn {
     HttpFetch,
     Exec,
+    ExecAny,
+    AskUser,
+    GetAnswer,
     ListProjectFiles,
     ReadFile,
+    WriteFile,
     StorePut,
     StoreGet,
+    StoreDelete,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -33,11 +38,16 @@ mod imp {
     extern "ExtismHost" {
         fn peckboard_http_fetch(input: String) -> String;
         fn peckboard_exec(input: String) -> String;
+        fn peckboard_exec_any(input: String) -> String;
+        fn peckboard_ask_user(input: String) -> String;
+        fn peckboard_get_answer(input: String) -> String;
         fn peckboard_list_project_files(input: String) -> String;
         fn peckboard_read_file(input: String) -> String;
+        fn peckboard_write_file(input: String) -> String;
         fn peckboard_store_put(input: String) -> String;
         fn peckboard_store_get(input: String) -> String;
         fn peckboard_store_list(input: String) -> String;
+        fn peckboard_store_delete(input: String) -> String;
     }
 
     /// Invoke a host function with a JSON value, parse its JSON reply, and
@@ -51,10 +61,15 @@ mod imp {
             match which {
                 HostFn::HttpFetch => peckboard_http_fetch(s),
                 HostFn::Exec => peckboard_exec(s),
+                HostFn::ExecAny => peckboard_exec_any(s),
+                HostFn::AskUser => peckboard_ask_user(s),
+                HostFn::GetAnswer => peckboard_get_answer(s),
                 HostFn::ListProjectFiles => peckboard_list_project_files(s),
                 HostFn::ReadFile => peckboard_read_file(s),
+                HostFn::WriteFile => peckboard_write_file(s),
                 HostFn::StorePut => peckboard_store_put(s),
                 HostFn::StoreGet => peckboard_store_get(s),
+                HostFn::StoreDelete => peckboard_store_delete(s),
             }
         }
         .map_err(|e| e.to_string())?;

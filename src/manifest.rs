@@ -120,6 +120,22 @@ pub fn manifest_json() -> String {
                 }
             },
             {
+                "name": "write_file",
+                "title": "Write a project file",
+                "description": "Write (or append to) a UTF-8 text file in the current project folder. Overwrites by default; set append=true to append. Missing parent directories are created unless create_dirs=false. Path must be project-relative and stay within the folder.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Project-relative file path to write." },
+                        "content": { "type": "string", "description": "The full text to write (or to append when append=true)." },
+                        "append": { "type": "boolean", "description": "Append to the file instead of overwriting (default false)." },
+                        "create_dirs": { "type": "boolean", "description": "Create missing parent directories (default true)." }
+                    },
+                    "required": ["path", "content"],
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "git",
                 "title": "Run a read-only git command",
                 "description": "Run a READ-ONLY git subcommand in the current project folder and return its output (exit_code, stdout, stderr). Permitted subcommands: status, log, diff, show, branch, blame, ls-files, ls-tree, rev-parse, rev-list, describe, shortlog, tag, remote, for-each-ref, cat-file, name-rev, symbolic-ref, whatchanged, reflog. Mutating commands are rejected.",
@@ -131,6 +147,21 @@ pub fn manifest_json() -> String {
                         "timeout_secs": { "type": "integer", "description": "Optional timeout (default 120, max 600)." }
                     },
                     "required": ["subcommand"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "run_command",
+                "title": "Run a command (with user approval)",
+                "description": "Run an arbitrary command in the current project folder, gated by USER APPROVAL. If the program is on the operator allowlist or was previously approved 'always', it runs immediately. Otherwise this asks the user to approve (Approve once / Approve always / Deny) and returns status 'awaiting_approval' — the user's answer resumes the session, then you re-call run_command with the SAME command to proceed. Args are passed as an argv array (no shell); cwd is the project folder; output is capped and timed out.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Bare executable name (no path, no shell), e.g. \"rg\"." },
+                        "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments passed after the command, e.g. [\"-n\", \"TODO\", \"src\"]." },
+                        "timeout_secs": { "type": "integer", "description": "Optional timeout (default 120, max 600)." }
+                    },
+                    "required": ["command"],
                     "additionalProperties": false
                 }
             },
@@ -154,8 +185,11 @@ pub fn manifest_json() -> String {
             "provide_mcp_tools",
             "data_store",
             "project_files_read",
+            "project_files_write",
             "http_fetch",
-            "process_exec"
+            "process_exec",
+            "process_exec_any",
+            "ask_user"
         ],
     });
     manifest.to_string()

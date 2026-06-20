@@ -1,8 +1,10 @@
-//! File tools: `search_files`, `list_files`, and `read_file`.
+//! File tools: `search_files`, `list_files`, `read_file`, and `write_file`.
 //!
-//! All three go through the host's folder-scoped file access
-//! (`peckboard_list_project_files` / `peckboard_read_file`), so they can only
-//! ever see the caller's own project folder — the host enforces containment.
+//! All go through the host's folder-scoped file access
+//! (`peckboard_list_project_files` / `peckboard_read_file` /
+//! `peckboard_write_file`), so they can only ever see — or modify — the
+//! caller's own project folder; the host enforces containment (including
+//! symlink-escape checks on writes).
 
 use crate::host::{HostFn, call_host};
 
@@ -88,6 +90,39 @@ pub fn read_file_tool(args: serde_json::Value) -> Result<serde_json::Value, Stri
         "file_truncated": truncated,
         "content": content,
     }))
+}
+
+// ── write_file ────────────────────────────────────────────────────────
+
+pub fn write_file_tool(args: serde_json::Value) -> Result<serde_json::Value, String> {
+    let path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or("`path` (project-relative) is required")?;
+    let content = args
+        .get("content")
+        .and_then(|v| v.as_str())
+        .ok_or("`content` (string) is required")?;
+    let append = args
+        .get("append")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // Default to creating missing parent directories — the common case for an
+    // agent writing a new file into a fresh path.
+    let create_dirs = args
+        .get("create_dirs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    call_host(
+        HostFn::WriteFile,
+        &serde_json::json!({
+            "path": path,
+            "content": content,
+            "append": append,
+            "create_dirs": create_dirs,
+        }),
+    )
 }
 
 // ── search_files ──────────────────────────────────────────────────────

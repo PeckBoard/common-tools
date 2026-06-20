@@ -8,10 +8,12 @@
 //!   into a stored *reference*, then read specific parts of it (lines / slice /
 //!   search) so a big page never floods the agent's context; plus HTML→text
 //!   parsing with title/heading/link extraction.
-//! - **search_files** / **list_files** / **read_file** — search and read files
-//!   in the caller's project folder.
+//! - **search_files** / **list_files** / **read_file** / **write_file** —
+//!   search, read, and write files in the caller's project folder.
 //! - **git** — run a read-only git subcommand in the project folder.
 //! - **run_tests** — detect and run the project's test suite.
+//! - **run_command** — run an arbitrary command, gated by interactive
+//!   per-command user approval (Approve once / always / Deny).
 //!
 //! The capability boundaries (SSRF containment for fetch, the command
 //! allowlist + folder-pinned cwd for exec, folder containment for file access)
@@ -33,6 +35,7 @@
 // the wasm build stays strict.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code, unused_imports))]
 
+mod cli;
 mod exec_tools;
 mod files;
 mod host;
@@ -52,9 +55,10 @@ mod entry {
         Ok(crate::manifest::manifest_json())
     }
 
-    /// `init` — this plugin has no config; acknowledge and move on.
+    /// `init` — parse the operator config (e.g. `exec_allow` for run_command).
     #[plugin_fn]
-    pub fn init(_config: String) -> FnResult<String> {
+    pub fn init(config: String) -> FnResult<String> {
+        crate::cli::init_config(&config);
         Ok(serde_json::json!({ "ok": true }).to_string())
     }
 
@@ -95,6 +99,14 @@ fn handle_invoke(payload: serde_json::Value) -> String {
         .get("arguments")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    // The trusted caller context core hands the plugin; `run_command` keys its
+    // per-command approvals to the caller's session.
+    let session_id = payload
+        .get("context")
+        .and_then(|c| c.get("sessionId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
 
     let result: Result<serde_json::Value, String> = match tool.as_str() {
         "math" => math::eval_tool(args),
@@ -104,8 +116,10 @@ fn handle_invoke(payload: serde_json::Value) -> String {
         "search_files" => files::search_files_tool(args),
         "list_files" => files::list_files_tool(args),
         "read_file" => files::read_file_tool(args),
+        "write_file" => files::write_file_tool(args),
         "git" => exec_tools::git_tool(args),
         "run_tests" => exec_tools::run_tests_tool(args),
+        "run_command" => cli::run_command_tool(args, &session_id),
         other => return cancel(&format!("common-tools does not provide tool '{other}'")),
     };
 
