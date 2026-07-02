@@ -121,7 +121,7 @@ pub fn manifest_json() -> String {
             {
                 "name": "read_file",
                 "title": "Read a project file",
-                "description": "Read a UTF-8 text file from the current project folder. Optionally return only a line window (start_line + line_count). Path must be project-relative and stay within the folder.",
+                "description": "Read a UTF-8 text file from the current project folder. AVOID reading whole files: for source code, prefer file_outline + read_symbol to find and read just the relevant function/class; otherwise pass a line window (start_line + line_count). Returns the whole file's content `hash` — keep it to pass as edit_file's original_hash. Path must be project-relative and stay within the folder.",
                 "input_schema": {
                     "type": "object",
                     "properties": {
@@ -136,7 +136,7 @@ pub fn manifest_json() -> String {
             {
                 "name": "write_file",
                 "title": "Write a project file",
-                "description": "Write (or append to) a UTF-8 text file in the current project folder. Overwrites by default; set append=true to append. Missing parent directories are created unless create_dirs=false. Path must be project-relative and stay within the folder.",
+                "description": "Write (or append to) a UTF-8 text file in the current project folder. Use this to CREATE new files or fully rewrite one — to modify an existing file, prefer edit_file (targeted, hash-guarded edits without resending the content). Overwrites by default; set append=true to append. Missing parent directories are created unless create_dirs=false. Returns the written content's `hash` for use with edit_file. Path must be project-relative and stay within the folder.",
                 "input_schema": {
                     "type": "object",
                     "properties": {
@@ -146,6 +146,70 @@ pub fn manifest_json() -> String {
                         "create_dirs": { "type": "boolean", "description": "Create missing parent directories (default true)." }
                     },
                     "required": ["path", "content"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "edit_file",
+                "title": "Edit a project file (hash-guarded)",
+                "description": "Modify an existing UTF-8 text file with targeted insert/update/delete operations instead of rewriting it. Guarded by optimistic concurrency: pass the `hash` you got from read_file / file_outline / read_symbol / write_file / a previous edit_file as original_hash — if the file on disk no longer matches, the edit is rejected and the current hash is reported so you can re-read and retry. All line/column numbers are 1-based and refer to the file BEFORE any of this call's edits (ranges must not overlap). Omit columns to operate on whole lines; provide columns for within-line edits (columns count characters; end_column is exclusive). Returns the new `hash` — use it as original_hash for your next edit of this file.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Project-relative path of an existing file." },
+                        "original_hash": { "type": "string", "description": "The file's content hash as last read; proves you are editing the version you think you are." },
+                        "edits": {
+                            "type": "array",
+                            "description": "The operations to apply, each addressed against the original file.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "op": { "type": "string", "enum": ["insert", "update", "delete"], "description": "What to do." },
+                                    "line": { "type": "integer", "description": "insert: target line. Without `column`, `text` is inserted as new line(s) BEFORE this line (use total_lines+1 to append at end of file). With `column`, `text` is inserted inside this line at that character position." },
+                                    "column": { "type": "integer", "description": "insert only: 1-based character position within `line`." },
+                                    "start_line": { "type": "integer", "description": "update/delete: first line of the range." },
+                                    "start_column": { "type": "integer", "description": "update/delete: optional 1-based start character (inclusive). Provide both columns or neither." },
+                                    "end_line": { "type": "integer", "description": "update/delete: last line of the range (inclusive in whole-line mode)." },
+                                    "end_column": { "type": "integer", "description": "update/delete: optional 1-based end character (exclusive)." },
+                                    "text": { "type": "string", "description": "insert/update: the new text. In whole-line mode it replaces the whole lines; multi-line strings are fine." }
+                                },
+                                "required": ["op"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["path", "original_hash", "edits"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "file_outline",
+                "title": "Outline a source file's symbols",
+                "description": "Parse a source file deterministically (no AI) and list its symbols — functions, classes, methods, types, etc. — with their kind, enclosing parent, 1-based start/end lines, and signature, plus the file's content `hash`. Supports Rust, TypeScript/JavaScript, Python, Go, Java/Kotlin, and C/C++ (by file extension). Use this FIRST to find the part of a file you need, then read_symbol (or read_file with a line window) — don't read whole files.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Project-relative path of the source file." },
+                        "name_contains": { "type": "string", "description": "Only list symbols whose name contains this substring (case-insensitive)." },
+                        "max": { "type": "integer", "description": "Cap on returned symbols (default 200, max 1000)." }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "read_symbol",
+                "title": "Read one symbol from a source file",
+                "description": "Read just the source of a named function/class/method from a file (languages as in file_outline), returning its content with start/end lines and the file's `hash` — ready to use with edit_file. Matches the exact symbol name; if several symbols share it, disambiguate with `kind` and/or `parent` (the enclosing class/impl, or a Go method's receiver type).",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Project-relative path of the source file." },
+                        "name": { "type": "string", "description": "Exact symbol name, e.g. \"handle_invoke\" or \"Repo\"." },
+                        "kind": { "type": "string", "description": "Optional filter, e.g. fn/function/method/class/struct/impl/trait." },
+                        "parent": { "type": "string", "description": "Optional filter: name of the enclosing container (class, impl, module) or a Go receiver type." }
+                    },
+                    "required": ["path", "name"],
                     "additionalProperties": false
                 }
             },

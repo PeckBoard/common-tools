@@ -1,6 +1,6 @@
 [package]
 name = "peckboard-common-tools-plugin"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2024"
 description = "Common worker tools for Peckboard (math, web search/fetch/parse, file search, git, tests), served as a WASM plugin."
 repository = "https://github.com/PeckBoard/common-tools"
@@ -26,6 +26,9 @@ regex = { version = "1", default-features = false, features = [
     "unicode-case",
     "unicode-perl",
 ] }
+# Content hashing for the hash-guarded `edit_file` tool (pure Rust, builds on
+# wasm32-unknown-unknown).
+sha2 = { version = "0.10", default-features = false }
 
 [profile.release]
 # Smaller, self-contained wasm: strip and optimize for size. The sandbox

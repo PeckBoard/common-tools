@@ -6,6 +6,7 @@
 //! caller's own project folder; the host enforces containment (including
 //! symlink-escape checks on writes).
 
+use crate::edit::hash_text;
 use crate::host::{HostFn, call_host};
 
 /// Hard caps so a search over a large repo can't run away or flood the agent.
@@ -55,6 +56,9 @@ pub fn read_file_tool(args: serde_json::Value) -> Result<serde_json::Value, Stri
     let resp = call_host(HostFn::ReadFile, &serde_json::json!({ "path": path }))?;
     let content = resp["content"].as_str().unwrap_or("").to_string();
     let truncated = resp["truncated"].as_bool().unwrap_or(false);
+    // Whole-file content hash for edit_file's optimistic-concurrency check.
+    // A truncated read can't produce a meaningful hash, so omit it.
+    let hash = (!truncated).then(|| hash_text(&content));
 
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
@@ -80,6 +84,7 @@ pub fn read_file_tool(args: serde_json::Value) -> Result<serde_json::Value, Stri
             "total_lines": total,
             "has_more": to < total,
             "file_truncated": truncated,
+            "hash": hash,
             "content": lines[from..to].join("\n"),
         }));
     }
@@ -88,6 +93,7 @@ pub fn read_file_tool(args: serde_json::Value) -> Result<serde_json::Value, Stri
         "path": path,
         "total_lines": total,
         "file_truncated": truncated,
+        "hash": hash,
         "content": content,
     }))
 }
@@ -114,7 +120,7 @@ pub fn write_file_tool(args: serde_json::Value) -> Result<serde_json::Value, Str
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    call_host(
+    let mut resp = call_host(
         HostFn::WriteFile,
         &serde_json::json!({
             "path": path,
@@ -122,7 +128,13 @@ pub fn write_file_tool(args: serde_json::Value) -> Result<serde_json::Value, Str
             "append": append,
             "create_dirs": create_dirs,
         }),
-    )
+    )?;
+    // Hand back the content hash so a follow-up edit_file can prove it is
+    // editing what it just wrote. Unknowable cheaply for appends.
+    if !append && let Some(obj) = resp.as_object_mut() {
+        obj.insert("hash".into(), serde_json::Value::String(hash_text(content)));
+    }
+    Ok(resp)
 }
 
 // ── search_files ──────────────────────────────────────────────────────
